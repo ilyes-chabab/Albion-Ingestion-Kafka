@@ -1,22 +1,29 @@
 """
 ### Pipeline quotidien Albion Online
 
-`create_topics` ➜ `ingest` ➜ `validate`
+`ingest` ➜ `publish_kafka` ➜ `validate` ➜ `transform`
 
 | Tâche | Script | Rôle |
 |---|---|---|
-| `create_topics` | `kafka/scripts/create_topics.py` | Crée les topics s'ils n'existent pas (sans effet sinon) |
-| `ingest` | `kafka/scripts/producer.py --source connector` | Connecteur Hugging Face ➜ topic brut, seulement si le `sha` a changé |
-| `validate` | `validation/validator.py --fail-on-alert` | Topic brut ➜ `.validated` / `.dlq` |
+| `ingest` | `connectors/albion_connector.py` | Télécharge le Parquet depuis Hugging Face, seulement si le `sha` a changé |
+| `publish_kafka` | `kafka/scripts/create_topics.py` puis `kafka/scripts/producer.py --source <parquet>` | Crée les topics s'ils n'existent pas, puis publie le fichier téléchargé dans le topic brut |
+| `validate` | `validation/validator.py --fail-on-alert` | Contrôle le contrat : topic brut ➜ `.checked` (valides, inchangés) / `.dlq` |
+| `transform` | `transformation/transformer.py` | Normalise et dédoublonne : `.checked` ➜ `.validated` |
 
+* `ingest` ne touche pas à Kafka : il transmet à `publish_kafka` (par XCom) le `sha` et le chemin du fichier.
+* Le `sha` n'est enregistré qu'après la livraison de tous les messages : si `publish_kafka` échoue,
+  la version sera téléchargée et publiée à nouveau à la prochaine exécution.
 * Le `run_id` Airflow est transmis au producer : il se retrouve dans les headers Kafka,
   puis dans la DLQ et les logs du validateur.
-* `validate` tourne même quand rien n'a été publié : il traite alors les éventuels messages
-  restés en attente dans le topic brut (après un échec précédent, par exemple).
+* `validate` et `transform` tournent même quand rien n'a été publié : ils traitent alors les éventuels
+  messages restés en attente dans leur topic d'entrée (après un échec précédent, par exemple).
 * Un taux de rejet supérieur au seuil (code de sortie 2) fait échouer `validate` **sans relance** :
   une relance ne retrouverait aucun nouveau message et masquerait l'alerte.
-* Relancer une tâche ou une exécution ne crée pas de doublon (`sha` + empreintes du validateur).
-* Paramètre `force` (« Trigger DAG w/ config ») : republie le dataset même si son `sha` n'a pas changé.
+* Une alerte de `validate` arrête l'exécution avant `transform` : rien n'est transformé tant que l'alerte
+  n'est pas comprise. Les messages valides attendent dans `.checked` et seront transformés à la reprise.
+* Relancer une tâche ou une exécution ne crée pas de doublon (`sha`, positions mémorisées par le validateur,
+  empreintes mémorisées par le transformateur).
+* Paramètre `force` (« Trigger DAG w/ config ») : télécharge et republie le dataset même si son `sha` n'a pas changé.
 """
 from __future__ import annotations
 
@@ -69,7 +76,7 @@ def run_script(script: str, *args: str, fatal_codes: tuple[int, ...] = ()) -> li
 
 
 def _last_json_block(lines: list[str]) -> dict | None:
-    """Bilan JSON affiché en fin de script par le producer (dernier objet commençant par « { » en colonne 0)."""
+    """Bilan JSON affiché en fin de script par le connecteur et le producer (dernier objet commençant par « { » en colonne 0)."""
     starts = [i for i, line in enumerate(lines) if line == "{"]
     if not starts:
         return None
@@ -79,37 +86,56 @@ def _last_json_block(lines: list[str]) -> dict | None:
         return None
 
 
-def _validator_summary(lines: list[str]) -> dict | None:
-    """Bilan du validateur : sa ligne de log JSON « validation terminée »."""
+def _summary_log(lines: list[str], event: str) -> dict | None:
+    """Bilan d'un consumer (validateur, transformateur) : sa ligne de log JSON `event`."""
     for line in reversed(lines):
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(entry, dict) and entry.get("event") == "validation terminée":
+        if isinstance(entry, dict) and entry.get("event") == event:
             return entry
     return None
 
 
-def create_topics() -> None:
-    run_script("kafka/scripts/create_topics.py")
+def ingest(params: dict) -> dict:
+    args = ["--force"] if params.get("force") else []  # télécharge même si le sha n'a pas changé
+    lines = run_script("connectors/albion_connector.py", *args)
+    result = _last_json_block(lines)
+    if not result or result.get("status") not in ("downloaded", "unchanged"):
+        raise AirflowException(f"bilan du connecteur illisible : {result}")
+    log.info("ingestion : statut=%s, sha=%s, lignes=%s",
+             result["status"], result.get("dataset_sha"), result.get("rows"))
+    return result  # lu par publish_kafka, et visible dans l'onglet XCom de la tâche
 
 
-def ingest(run_id: str, params: dict) -> dict | None:
-    args = ["--source", "connector", "--run-id", run_id]
-    if params.get("force"):
-        args.append("--force")  # republie même si le sha n'a pas changé (le validateur absorbe les doublons)
-    lines = run_script("kafka/scripts/producer.py", *args)
+def publish_kafka(run_id: str, ti) -> dict | None:
+    run_script("kafka/scripts/create_topics.py")  # sans effet si les topics existent déjà
+
+    ingested = ti.xcom_pull(task_ids="ingest")
+    if not ingested:
+        raise AirflowException("aucun bilan reçu de la tâche ingest")
+    if ingested["status"] != "downloaded":
+        log.info("dataset inchangé (sha=%s) : rien à publier", ingested.get("dataset_sha"))
+        return {"status": "unchanged", "dataset_sha": ingested.get("dataset_sha"), "delivered": 0}
+
+    lines = run_script("kafka/scripts/producer.py", "--source", ingested["file"],
+                       "--dataset-sha", ingested["dataset_sha"], "--run-id", run_id)
     stats = _last_json_block(lines)
     if stats:
-        log.info("ingestion : statut=%s, sha=%s, livrés=%s",
+        log.info("publication : statut=%s, sha=%s, livrés=%s",
                  stats.get("status"), stats.get("dataset_sha"), stats.get("delivered"))
     return stats  # bilan visible dans l'onglet XCom de la tâche
 
 
 def validate() -> dict | None:
     lines = run_script("validation/validator.py", "--fail-on-alert", fatal_codes=(VALIDATOR_ALERT_EXIT_CODE,))
-    return _validator_summary(lines)
+    return _summary_log(lines, "validation terminée")
+
+
+def transform() -> dict | None:
+    lines = run_script("transformation/transformer.py")
+    return _summary_log(lines, "transformation terminée")
 
 
 default_args = {
@@ -123,20 +149,21 @@ default_args = {
 
 with DAG(
     dag_id="albion_market_pipeline",
-    description="Hugging Face ➜ Kafka ➜ validation / DLQ, une fois par jour",
+    description="Hugging Face ➜ Kafka ➜ validation / DLQ ➜ transformation, une fois par jour",
     doc_md=__doc__,
     schedule="@daily",
     start_date=datetime(2026, 11, 1, tzinfo=timezone.utc),
     catchup=False,  # pas de rattrapage des jours passés : la source est un snapshot, pas un historique
-    max_active_runs=1,  # deux exécutions simultanées se disputeraient l'état (sha, validator.sqlite)
+    max_active_runs=1,  # deux exécutions simultanées se disputeraient l'état (sha, fichiers SQLite)
     dagrun_timeout=timedelta(hours=2),
     default_args=default_args,
     params={"force": Param(False, type="boolean",
-                           description="Republier le dataset même si son sha n'a pas changé")},
+                           description="Télécharger et republier le dataset même si son sha n'a pas changé")},
     tags=["albion", "kafka", "ingestion"],
 ) as dag:
-    t_create_topics = PythonOperator(task_id="create_topics", python_callable=create_topics)
     t_ingest = PythonOperator(task_id="ingest", python_callable=ingest)
+    t_publish_kafka = PythonOperator(task_id="publish_kafka", python_callable=publish_kafka)
     t_validate = PythonOperator(task_id="validate", python_callable=validate)
+    t_transform = PythonOperator(task_id="transform", python_callable=transform)
 
-    t_create_topics >> t_ingest >> t_validate
+    t_ingest >> t_publish_kafka >> t_validate >> t_transform

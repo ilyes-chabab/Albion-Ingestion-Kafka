@@ -1,12 +1,14 @@
-"""Consumer de validation : topic brut -> validés / DLQ.
+"""Consumer de validation : topic brut -> contrôlés / DLQ.
 
-    albion.market.prices  --(désérialiser, valider, normaliser, dédoublonner)-->
-        albion.market.prices.validated   messages valides, normalisés, sans doublon
+    albion.market.prices  --(désérialiser, valider)-->
+        albion.market.prices.checked     messages valides, recopiés tels quels (transformés ensuite
+                                         par transformation/transformer.py)
         albion.market.prices.dlq         messages rejetés + métadonnées d'erreur
 
-Idempotent : chaque message traité est mémorisé dans data/state/validator.sqlite
-(empreinte du contenu pour les valides, position topic/partition/offset pour les rejets).
-Rejouer le topic (--replay) ne produit donc aucun doublon en sortie.
+Le validateur ne modifie pas les messages : la normalisation et le dédoublonnage sont l'étape suivante.
+
+Idempotent : la position (topic/partition/offset) de chaque message traité est mémorisée dans
+data/state/validator.sqlite. Rejouer le topic (--replay) ne renvoie donc rien deux fois.
 
     python validation/validator.py               # traite les nouveaux messages
     python validation/validator.py --replay      # relit tout le topic brut depuis le début
@@ -15,7 +17,6 @@ import argparse
 import json
 import logging
 import os
-import sqlite3
 import sys
 import time
 from collections import Counter
@@ -23,74 +24,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, Producer
-from confluent_kafka.admin import AdminClient, NewTopic
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "kafka" / "scripts"))
-import config  # noqa: E402  (bootstrap, noms des topics brut et DLQ)
+import config  # noqa: E402  (bootstrap, noms des topics)
 import rules  # noqa: E402
+from create_topics import create_topics  # noqa: E402
+from pipeline_common import SeenStore, json_logger, kafka_headers  # noqa: E402
 
-TOPIC_VALIDATED = os.getenv("KAFKA_TOPIC_VALIDATED", "albion.market.prices.validated")
 GROUP_ID = os.getenv("KAFKA_VALIDATOR_GROUP", "albion-market-validator")
 STATE_DB = PROJECT_ROOT / "data" / "state" / "validator.sqlite"
 ALERT_THRESHOLD = float(os.getenv("VALIDATION_ALERT_THRESHOLD", "0.05"))  # 5 % de rejets
 
 
-# ---------- logs structurés (une ligne JSON par événement) ----------
-class JsonFormatter(logging.Formatter):
-    def format(self, record):
-        entry = {"ts": datetime.now(timezone.utc).isoformat(), "level": record.levelname,
-                 "logger": record.name, "event": record.getMessage()}
-        entry.update(getattr(record, "fields", {}))
-        return json.dumps(entry, ensure_ascii=False)
-
-
-log = logging.getLogger("validator")
-_handler = logging.StreamHandler(sys.stdout)
-_handler.setFormatter(JsonFormatter())
-log.addHandler(_handler)
-log.setLevel(logging.INFO)
-
-
-def _log(level, event, **fields):
-    log.log(level, event, extra={"fields": fields})
-
-
-# ---------- mémoire des messages déjà traités ----------
-class SeenStore:
-    def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path))
-        self.db.execute("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, kind TEXT, seen_at TEXT)")
-
-    def has(self, ident: str) -> bool:
-        return self.db.execute("SELECT 1 FROM seen WHERE id = ?", (ident,)).fetchone() is not None
-
-    def add_all(self, items):
-        now = datetime.now(timezone.utc).isoformat()
-        self.db.executemany("INSERT OR IGNORE INTO seen VALUES (?, ?, ?)", [(i, k, now) for i, k in items])
-        self.db.commit()
-
-
-def ensure_validated_topic():
-    admin = AdminClient({"bootstrap.servers": config.BOOTSTRAP_SERVERS})
-    topic = NewTopic(TOPIC_VALIDATED, num_partitions=3, replication_factor=config.REPLICATION_FACTOR,
-                     config={"retention.ms": str(7 * 24 * 3600 * 1000), "cleanup.policy": "delete"})
-    try:
-        admin.create_topics([topic])[TOPIC_VALIDATED].result()
-        _log(logging.INFO, "topic créé", topic=TOPIC_VALIDATED)
-    except Exception as exc:  # noqa: BLE001
-        err = exc.args[0] if exc.args else None
-        if not (isinstance(err, KafkaError) and err.code() == KafkaError.TOPIC_ALREADY_EXISTS):
-            raise
-
-
-def _headers(msg) -> dict:
-    return {k: (v.decode("utf-8", "replace") if v else None) for k, v in (msg.headers() or [])}
+_log = json_logger("validator")
 
 
 def run(replay: bool = False, idle_timeout: float = 10.0) -> dict:
-    ensure_validated_topic()
+    create_topics(names=(config.TOPIC_CHECKED, config.TOPIC_DLQ), verbose=False)
     store = SeenStore(STATE_DB)
     consumer = Consumer({
         "bootstrap.servers": config.BOOTSTRAP_SERVERS,
@@ -111,7 +62,6 @@ def run(replay: bool = False, idle_timeout: float = 10.0) -> dict:
 
     stats = Counter()
     reasons = Counter()
-    latest_observation = None  # date d'observation la plus récente (fraîcheur des données)
     delivery_errors = []
     started = time.monotonic()
     last_message_at = time.monotonic()
@@ -137,7 +87,7 @@ def run(replay: bool = False, idle_timeout: float = 10.0) -> dict:
                         _log(logging.ERROR, "erreur kafka", error=str(msg.error()))
                     continue
                 stats["read"] += 1
-                headers = _headers(msg)
+                headers = kafka_headers(msg)
                 position = f"{msg.topic()}:{msg.partition()}:{msg.offset()}"
 
                 # 1. Désérialiser, puis 2. valider
@@ -149,11 +99,13 @@ def run(replay: bool = False, idle_timeout: float = 10.0) -> dict:
                     stage = "validation" if parsed else "deserialization"
                     errors = [f"{'erreur de validation' if parsed else 'JSON invalide'} : {exc}"]
 
-                # 2. Rejeté -> DLQ (une seule fois par position, même en cas de rejeu)
+                # Déjà traité (rejeu du topic) : rien n'est renvoyé une deuxième fois
+                if store.has("pos:" + position) or ("pos:" + position) in batch_seen:
+                    stats["already_processed"] += 1
+                    continue
+
+                # 3a. Rejeté -> DLQ
                 if errors:
-                    if store.has("pos:" + position) or ("pos:" + position) in batch_seen:
-                        stats["already_processed"] += 1
-                        continue
                     stats["invalid"] += 1
                     field = errors[0].split(":")[0].strip()
                     reasons[field] += 1
@@ -186,28 +138,17 @@ def run(replay: bool = False, idle_timeout: float = 10.0) -> dict:
                     batch_seen.add("pos:" + position)
                     continue
 
-                # 3. Normaliser puis dédoublonner sur l'empreinte du contenu
-                record = rules.normalize(message)
-                fp = rules.fingerprint(record)
-                if store.has("fp:" + fp) or ("fp:" + fp) in batch_seen:
-                    stats["duplicates"] += 1
-                    continue
-
-                # 4. Valide -> topic validated
-                record["fingerprint"] = fp
-                record["validated_at"] = datetime.now(timezone.utc).isoformat()
-                out_headers = [(k, v.encode()) for k, v in headers.items() if v is not None and k in
-                               ("message_id", "run_id", "dataset_sha", "source")]
-                out_headers.append(("source_position", position.encode()))
-                producer.produce(TOPIC_VALIDATED, key=rules.business_key(record).encode(),
-                                 value=json.dumps(record, ensure_ascii=False).encode(),
+                # 3b. Valide -> topic checked, sans modification (la transformation est l'étape suivante)
+                out_headers = list(msg.headers() or []) + [
+                    ("source_position", position.encode()),
+                    ("validated_at", datetime.now(timezone.utc).isoformat().encode()),
+                    ("validator_version", rules.CONTRACT_VERSION.encode()),
+                ]
+                producer.produce(config.TOPIC_CHECKED, key=msg.key(), value=msg.value(),
                                  headers=out_headers, on_delivery=on_delivery)
                 stats["valid"] += 1
-                dates = [record[f"{f}_date"] for f in rules.PRICE_FIELDS if record[f"{f}_date"]]
-                if dates:
-                    latest_observation = max([latest_observation] + dates) if latest_observation else max(dates)
-                pending.append(("fp:" + fp, "valid"))
-                batch_seen.add("fp:" + fp)
+                pending.append(("pos:" + position, "valid"))
+                batch_seen.add("pos:" + position)
 
             # Ordre : 1) livrer les sorties, 2) mémoriser, 3) commiter l'offset
             producer.flush(60)
@@ -217,16 +158,16 @@ def run(replay: bool = False, idle_timeout: float = 10.0) -> dict:
             consumer.commit(asynchronous=False)
     finally:
         consumer.close()
+        store.close()
 
-    checked = stats["valid"] + stats["invalid"] + stats["duplicates"]
+    checked = stats["valid"] + stats["invalid"]
     invalid_rate = stats["invalid"] / checked if checked else 0.0
     summary = {
         "read": stats["read"], "valid": stats["valid"], "invalid": stats["invalid"],
-        "duplicates": stats["duplicates"], "already_processed": stats["already_processed"],
+        "already_processed": stats["already_processed"],
         "invalid_rate": round(invalid_rate, 4),
         "validation_rate": round(1 - invalid_rate, 4) if checked else None,
         "top_errors": dict(reasons.most_common(5)),
-        "latest_observation": latest_observation,
         "contract_version": rules.CONTRACT_VERSION,
         "duration_s": round(time.monotonic() - started, 1),
         "replay": replay,

@@ -6,6 +6,8 @@ Format attendu d'un message (celui de connectors/albion_connector.py) :
 Utilisation :
     python kafka/scripts/producer.py --source connector          # vraies données, si le dataset a changé
     python kafka/scripts/producer.py --source connector --force  # republier même sans changement
+    python kafka/scripts/producer.py --source data/input/data/market_prices.parquet --dataset-sha <sha>
+                                    # fichier déjà téléchargé par `albion_connector.py` (tâche ingest du DAG)
     python kafka/scripts/producer.py --source data/input/sample_market_prices.jsonl   # jeu d'exemple
 """
 import argparse
@@ -159,7 +161,25 @@ def publish_from_connector(run_id: Optional[str] = None, force: bool = False) ->
         return {"run_id": run_id, "dataset_sha": sha, "status": "unchanged", "sent": 0, "delivered": 0,
                 "failed": 0, "skipped": 0}
 
-    stats = publish(connector.extract_data(sha), run_id=run_id)
+    return _publish_version(connector, connector.extract_data(sha), sha, run_id)
+
+
+def publish_from_parquet(path: str, dataset_sha: Optional[str] = None, run_id: Optional[str] = None) -> dict:
+    """Publie un fichier Parquet déjà téléchargé par le connecteur (tâche `ingest` du DAG).
+
+    Avec dataset_sha, la version est marquée comme ingérée une fois TOUS les messages livrés.
+    """
+    connector = _load_connector()
+    records = connector.read_parquet(path, dataset_sha)
+    if dataset_sha is None:
+        stats = publish(records, run_id=run_id)
+        stats["status"] = "published" if stats["failed"] == 0 else "failed"
+        return stats
+    return _publish_version(connector, records, dataset_sha, run_id)
+
+
+def _publish_version(connector, records: Iterable[dict], sha: str, run_id: Optional[str]) -> dict:
+    stats = publish(records, run_id=run_id)
     stats["dataset_sha"] = sha
     if stats["failed"] == 0:
         connector.save_last_sha(sha, run_id=stats["run_id"], rows=stats["delivered"])
@@ -172,14 +192,19 @@ def publish_from_connector(run_id: Optional[str] = None, force: bool = False) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", required=True,
-                        help="'connector' pour le connecteur Hugging Face, ou chemin d'un fichier JSON Lines")
+                        help="'connector' pour le connecteur Hugging Face, ou chemin d'un fichier "
+                             ".parquet (déjà téléchargé) ou JSON Lines")
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--force", action="store_true",
                         help="avec --source connector : republier même si le dataset n'a pas changé")
+    parser.add_argument("--dataset-sha", default=None,
+                        help="avec un fichier .parquet : version publiée, enregistrée comme ingérée après livraison")
     args = parser.parse_args()
 
     if args.source == "connector":
         stats = publish_from_connector(run_id=args.run_id, force=args.force)
+    elif args.source.endswith(".parquet"):
+        stats = publish_from_parquet(args.source, dataset_sha=args.dataset_sha, run_id=args.run_id)
     else:
         stats = publish(read_jsonl(args.source), run_id=args.run_id)
     print(json.dumps(stats, ensure_ascii=False, indent=2))

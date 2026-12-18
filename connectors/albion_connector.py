@@ -1,6 +1,8 @@
 
+import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -81,9 +83,8 @@ def get_hf_file(revision=None):
     return file_path
 
 
-# Extraire les données Parquet et les renvoyer sous forme structurée
-def extract_data(revision=None):
-    file_path = get_hf_file(revision)
+# Lire un fichier Parquet déjà téléchargé et renvoyer ses lignes au format des messages Kafka
+def read_parquet(file_path, revision=None):
     parquet_file = pq.ParquetFile(file_path)
 
     extraction_date = datetime.now(timezone.utc).isoformat()
@@ -98,11 +99,37 @@ def extract_data(revision=None):
             }
 
 
-if __name__ == "__main__":
+# Extraire les données Parquet (téléchargement puis lecture) et les renvoyer sous forme structurée
+def extract_data(revision=None):
+    return read_parquet(get_hf_file(revision), revision)
+
+
+# Ingestion : télécharger la dernière version du dataset si elle n'a pas encore été publiée.
+# Ne touche pas à Kafka, et n'enregistre pas le sha : c'est fait après la publication complète.
+def ingest(force=False):
     sha, is_new = check_new_version()
-    print(f"Version du dataset : {sha} ({'nouvelle' if is_new else 'déjà ingérée'})")
+    if not is_new and not force:
+        return {"status": "unchanged", "dataset_sha": sha}
 
-    extracted_data = extract_data(sha)
+    file_path = Path(get_hf_file(sha)).resolve()
+    rows = pq.ParquetFile(file_path).metadata.num_rows
+    try:
+        file_path = file_path.relative_to(PROJECT_ROOT)  # chemin relatif : valable sur l'hôte comme dans le conteneur
+    except ValueError:
+        pass
+    return {"status": "downloaded", "dataset_sha": sha, "file": str(file_path), "rows": rows}
 
-    # Afficher un message pour vérifier l'extraction
-    print(next(extracted_data))
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Télécharge la dernière version du dataset si elle n'a pas encore été publiée dans Kafka.")
+    parser.add_argument("--force", action="store_true",
+                        help="télécharger même si cette version a déjà été publiée")
+    args = parser.parse_args()
+
+    try:
+        result = ingest(force=args.force)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ingest] échec : {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(result, ensure_ascii=False, indent=2))

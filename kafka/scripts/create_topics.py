@@ -7,7 +7,8 @@ from confluent_kafka.admin import AdminClient, NewTopic
 import config
 
 
-def create_topics(bootstrap_servers: str = config.BOOTSTRAP_SERVERS) -> None:
+def create_topics(bootstrap_servers: str = config.BOOTSTRAP_SERVERS, names=None, verbose: bool = True) -> None:
+    """Crée les topics de config.TOPICS (ou seulement ceux de `names`)."""
     admin = AdminClient({"bootstrap.servers": bootstrap_servers})
     new_topics = [
         NewTopic(
@@ -17,17 +18,19 @@ def create_topics(bootstrap_servers: str = config.BOOTSTRAP_SERVERS) -> None:
             config=spec["config"],
         )
         for name, spec in config.TOPICS.items()
+        if names is None or name in names
     ]
 
     futures = admin.create_topics(new_topics, request_timeout=15)
     for name, future in futures.items():
         try:
             future.result()
-            print(f"[create_topics] topic créé : {name}")
+            print(f"[create_topics] topic créé : {name}")  # toujours affiché, même sans verbose
         except Exception as exc:  # noqa: BLE001
             err = exc.args[0] if exc.args else None
             if isinstance(err, KafkaError) and err.code() == KafkaError.TOPIC_ALREADY_EXISTS:
-                print(f"[create_topics] topic déjà existant : {name}")
+                if verbose:
+                    print(f"[create_topics] topic déjà existant : {name}")
             else:
                 raise
 

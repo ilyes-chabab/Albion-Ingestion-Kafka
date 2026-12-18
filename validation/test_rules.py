@@ -28,11 +28,7 @@ def variant(**changes):
 
 
 def test_valid_message():
-    record, errors = rules.check(VALID)
-    assert errors == [], errors
-    assert record["sell_price_min"] is None, "prix à 0 -> null"
-    assert record["buy_price_min"] == 708 and isinstance(record["buy_price_min"], int)
-    assert record["buy_price_min_date"] == "2026-11-04T06:45:00Z"
+    assert rules.validate(VALID) == [], rules.validate(VALID)
 
 
 def test_invalid_messages():
@@ -54,8 +50,8 @@ def test_invalid_messages():
         "date mal formée": variant(buy_price_min_date="04/11/2026"),
     }
     for name, msg in cases.items():
-        record, errors = rules.check(msg)
-        assert record is None and errors, f"{name} aurait dû être rejeté"
+        errors = rules.validate(msg)
+        assert errors, f"{name} aurait dû être rejeté"
         print(f"  rejeté ({name}) : {errors[0]}")
 
 
@@ -66,18 +62,7 @@ def test_contract_version():
     assert rules.validate(extra), "additionalProperties: false aussi sur l'enveloppe"
 
 
-def test_fingerprint_ignores_extraction_metadata():
-    a, _ = rules.check(VALID)
-    other = copy.deepcopy(VALID)
-    other["extract_date"], other["dataset_sha"] = "2026-12-01T00:00:00+00:00", "0" * 40
-    b, _ = rules.check(other)
-    assert rules.fingerprint(a) == rules.fingerprint(b), "même contenu -> même empreinte"
-    c, _ = rules.check(variant(buy_price_max=3659.0))
-    assert rules.fingerprint(a) != rules.fingerprint(c), "contenu différent -> empreinte différente"
-
-
 if __name__ == "__main__":
-    for test in (test_valid_message, test_invalid_messages, test_contract_version,
-                 test_fingerprint_ignores_extraction_metadata):
+    for test in (test_valid_message, test_invalid_messages, test_contract_version):
         test()
         print(f"OK {test.__name__}")

@@ -5,7 +5,7 @@
 | **Version** | 1.0.0 (`x-contract-version` dans le schéma, `validator_version` dans la DLQ) |
 | **Producteur** | Connecteur Hugging Face, `connectors/albion_connector.py`, via `kafka/scripts/producer.py` |
 | **Topic d'entrée** | `albion.market.prices` (brut) |
-| **Topics de sortie** | `albion.market.prices.validated` (valides) et `albion.market.prices.dlq` (rejetés) |
+| **Topics de sortie** | `albion.market.prices.checked` (valides, non modifiés) et `albion.market.prices.dlq` (rejetés). Les valides sont ensuite normalisés et dédoublonnés vers `albion.market.prices.validated` par `transformation/transformer.py` |
 | **Schéma** | [`schemas/market_price.schema.json`](schemas/market_price.schema.json), JSON Schema 2020-12 |
 | **Règles supplémentaires** | [`rules.py`](rules.py), dans la fonction `business_errors` |
 | **Tests** | [`test_rules.py`](test_rules.py) |
@@ -28,7 +28,7 @@ Un message représente **l'état du marché pour un objet, dans une ville, à un
 | `data.buy_price_min` / `max` | Prix d'achat le plus bas / le plus haut proposé par les acheteurs | argent du jeu (silver), entier |
 | `data.*_date` | Moment où le prix correspondant a été observé | ISO 8601, heure UTC sans fuseau |
 
-**Convention de la source** : un prix à `0` avec une date `null` signifie **« aucun ordre »**, et non « gratuit ». À la normalisation, ce prix devient `null`.
+**Convention de la source** : un prix à `0` avec une date `null` signifie **« aucun ordre »**, et non « gratuit ». À la normalisation (`transformation/transform.py`), ce prix devient `null`.
 
 ## 2. Qualité : ce qui rend un message invalide
 
@@ -52,14 +52,14 @@ Toutes ces règles sont respectées à 100 % par le fichier réel (47 926 lignes
 ## 3. Fraîcheur
 
 - **Cohérence temporelle** (règle bloquante) : une date d'observation ne peut pas être postérieure à `extract_date`.
-- **Fraîcheur du lot** (indicateur, non bloquant) : le bilan du validateur donne `latest_observation`, la date d'observation la plus récente. C'est elle qui indique l'âge réel des données.
+- **Fraîcheur du lot** (indicateur, non bloquant) : le bilan du transformateur donne `latest_observation`, la date d'observation la plus récente. C'est elle qui indique l'âge réel des données.
 - **Engagement de la source** : le dataset est un snapshot publié ponctuellement, sans fréquence garantie. Le pipeline vérifie chaque jour s'il a changé (`sha`). Une alerte de fraîcheur, par exemple « aucune nouvelle version depuis N jours », relève de l'étape 6 (observabilité).
 
 ## 4. Unicité et doublons
 
 - **Clé métier** : `item_id|city|quality`. C'est la clé Kafka et la clé de partition.
 - La même clé peut revenir plusieurs fois avec des prix ou des dates différents. Ce sont des **observations successives**, pas des doublons. Le fichier source en contient 280.
-- **Doublon** : deux messages dont le contenu métier normalisé est identique, c'est-à-dire avec la même `fingerprint` (SHA-256). Les métadonnées d'extraction n'entrent pas dans le calcul.
+- **Doublon** : deux messages dont le contenu métier normalisé est identique, c'est-à-dire avec la même `fingerprint` (SHA-256). Les métadonnées d'extraction n'entrent pas dans le calcul. Les doublons sont écartés à la transformation, et n'atteignent jamais `albion.market.prices.validated`.
 
 ## 5. Gestion des évolutions
 
