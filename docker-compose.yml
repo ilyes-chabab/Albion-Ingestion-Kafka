@@ -34,7 +34,10 @@ services:
       - kafka
 
   airflow:
-    image: apache/airflow:2.10.5
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+    image: albion-airflow:2.10.5
     container_name: airflow
     ports:
       - "8080:8080"
@@ -43,9 +46,18 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
       AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      # Depuis un conteneur, le broker est joignable sur le listener interne
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:29092"
+      # Emplacement du projet monté (lu par le DAG)
+      ALBION_PROJECT_DIR: /opt/project
+      PYTHONUNBUFFERED: "1"
     volumes:
-      - ./dags:/opt/airflow/dags
+      - ./airflow/dags:/opt/airflow/dags
+      # Projet complet : scripts, .env (HF_TOKEN) et data/state partagés avec la machine hôte
+      - .:/opt/project
       - airflow_data:/opt/airflow
+    depends_on:
+      - kafka
     command: standalone
 
 volumes:

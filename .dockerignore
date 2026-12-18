@@ -1,0 +1,6 @@
+# Contexte de build de l'image Airflow : seul requirements.txt est utile.
+.git
+.venv
+.env
+data
+**/__pycache__
